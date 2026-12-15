@@ -48,6 +48,13 @@ Thumbs.db
 *.flv
 *.mov
 *.wmv
+*.csv
 
 # Pypi package files
 src/pasco.egg-info/
+
+# 构建与数据输出
+build/
+dist/
+*.dmg
+*.csv
