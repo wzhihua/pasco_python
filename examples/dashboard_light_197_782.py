@@ -15,6 +15,10 @@ TARGET_MEASUREMENT = "Illuminance"  # 替换为你的实际主测量项名称
 EXTRA_MEASUREMENTS = []  # 可选：其他要一并记录的测量项，如 ["SolarIrradiance"]
 INTERVAL_SECONDS = 1.0
 
+# 自动重连设置
+AUTO_RECONNECT = True
+RECONNECT_INTERVAL_SECONDS = 3.0  # 断开后每隔多少秒尝试重新连接
+
 INITIAL_LOW_THRESHOLD = 50.0     # 初始下限阈值（设为 None 则不启用）
 INITIAL_HIGH_THRESHOLD = 1000.0  # 初始上限阈值（设为 None 则不启用）
 INITIAL_CSV_RECORDING = True     # 启动时是否默认写入 CSV
@@ -24,7 +28,10 @@ ALERT_COOLDOWN_SECONDS = 5.0
 DASHBOARD_HOST = "127.0.0.1"
 DASHBOARD_PORT = 8765
 MAX_HISTORY_POINTS = 120  # 仪表盘折线图保留最近 120 个采样点
-CSV_PATH = Path(f"light_dash_{SENSOR_ID}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv")
+
+OUTPUT_DIR = Path.home() / "Desktop" / "PASCO_Light_Data"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+CSV_PATH = OUTPUT_DIR / f"light_dash_{SENSOR_ID}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
 # =========================================
 
 state_lock = threading.Lock()
@@ -33,6 +40,7 @@ shared_state = {
     "measurement": TARGET_MEASUREMENT,
     "unit": "",
     "connected": False,
+    "reconnect_attempts": 0,
     "csv_recording": INITIAL_CSV_RECORDING,
     "saved_rows": 0,
     "latest_value": None,
@@ -101,6 +109,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .status-NORMAL { color: var(--ok); }
   .status-LOW { color: var(--low); }
   .status-HIGH { color: var(--high); }
+  .status-RECONNECTING, .status-WAITING { color: var(--warn); }
   .thresh-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-top: 10px; }
   .field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 120px; }
   .field label { font-size: 12px; color: var(--muted); }
@@ -134,13 +143,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="label" id="measLabel">当前测量值</div>
       <div class="gauge-box">
         <svg class="gauge-svg" viewBox="0 0 300 185" aria-label="半圆刻度指针仪表盘">
-          <!-- 背景底弧 -->
           <path d="M 35 150 A 115 115 0 0 1 265 150" fill="none" stroke="#0f172a" stroke-width="18" stroke-linecap="round" />
-          <!-- 彩色区间弧段容器 -->
           <g id="gaugeZones"></g>
-          <!-- 刻度与数字容器 -->
           <g id="gaugeTicks"></g>
-          <!-- 动态指针（默认指向最左侧 -90 度） -->
           <g id="gaugeNeedle" class="gauge-needle" transform="rotate(-90)">
             <polygon points="150,48 145,150 155,150" fill="#f8fafc" />
             <circle cx="150" cy="150" r="10" fill="#1e293b" stroke="#f8fafc" stroke-width="3" />
@@ -189,8 +194,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </div>
 
   <div class="card">
-    <div class="label">阈值触发日志</div>
-    <div class="alerts" id="alertList">暂无告警记录</div>
+    <div class="label">状态与阈值日志</div>
+    <div class="alerts" id="alertList">暂无日志记录</div>
   </div>
 
 <script>
@@ -205,7 +210,6 @@ function bindInputFocus() {
   });
 }
 
-// 计算圆弧坐标（angleDeg: -90 为最左，0 为正上方，+90 为最右）
 function polarToCartesian(cx, cy, r, angleDeg) {
   const rad = (angleDeg - 90) * Math.PI / 180.0;
   return {
@@ -237,7 +241,6 @@ function updateGauge(value, lowT, highT, maxObserved) {
     return -90 + ((clamped - minScale) / (maxScale - minScale)) * 180;
   };
 
-  // 1. 绘制彩色区间弧段（过低蓝、正常绿、过高红）
   const zonesEl = document.getElementById('gaugeZones');
   const lowAngle = lowT !== null ? valToAngle(lowT) : -90;
   const highAngle = highT !== null ? valToAngle(highT) : 90;
@@ -254,7 +257,6 @@ function updateGauge(value, lowT, highT, maxObserved) {
   }
   zonesEl.innerHTML = zonePaths;
 
-  // 2. 绘制主副刻度线与刻度数字（共 5 大格、20 小格）
   const ticksEl = document.getElementById('gaugeTicks');
   let ticksMarkup = '';
   const totalSubTicks = 20;
@@ -275,7 +277,6 @@ function updateGauge(value, lowT, highT, maxObserved) {
   }
   ticksEl.innerHTML = ticksMarkup;
 
-  // 3. 转动指针
   const needleEl = document.getElementById('gaugeNeedle');
   const targetAngle = value !== null ? valToAngle(value) : -90;
   needleEl.setAttribute('transform', `rotate(${targetAngle.toFixed(2)})`);
@@ -436,8 +437,16 @@ async function refresh() {
     }
 
     const badge = document.getElementById('connBadge');
-    badge.textContent = d.connected ? '● 已连接' : '○ 未连接';
-    badge.style.color = d.connected ? '#22c55e' : '#f59e0b';
+    if (d.connected) {
+      badge.textContent = '● 已连接';
+      badge.style.color = '#22c55e';
+    } else if (d.reconnect_attempts > 0) {
+      badge.textContent = `↻ 重连中 (#${d.reconnect_attempts})`;
+      badge.style.color = '#f59e0b';
+    } else {
+      badge.textContent = '○ 未连接';
+      badge.style.color = '#f59e0b';
+    }
 
     const st = document.getElementById('statusText');
     st.textContent = d.alert_status;
@@ -575,6 +584,68 @@ def start_dashboard_server():
     return server
 
 
+def append_log_message(msg: str):
+    print(msg)
+    with state_lock:
+        shared_state["alerts"].append(msg)
+
+
+def safe_disconnect(sensor):
+    if sensor is None:
+        return
+    try:
+        sensor.disconnect()
+    except Exception:
+        pass
+
+
+def connect_sensor_with_retry(sensor_id: str, measurements: list[str], initial_connect: bool):
+    """连接传感器；若断开或刚启动连不上，按间隔持续重试直到 Ctrl+C。"""
+    attempt = 0
+    while True:
+        attempt += 1
+        sensor = None
+        try:
+            with state_lock:
+                shared_state["connected"] = False
+                shared_state["reconnect_attempts"] = attempt
+                shared_state["alert_status"] = "RECONNECTING" if not initial_connect else "WAITING"
+
+            if attempt == 1 or attempt % 3 == 1:
+                append_log_message(
+                    f"[{datetime.now().strftime('%H:%M:%S')}] 正在尝试连接传感器 {sensor_id}（第 {attempt} 次）..."
+                )
+
+            sensor = PASCOBLEDevice()
+            sensor.connect_by_id(sensor_id)
+
+            units = {}
+            for m in measurements:
+                units[m] = sensor.get_measurement_unit(m)
+
+            with state_lock:
+                shared_state["connected"] = True
+                shared_state["reconnect_attempts"] = 0
+                shared_state["unit"] = units[measurements[0]]
+                shared_state["alert_status"] = "NORMAL"
+
+            append_log_message(
+                f"[{datetime.now().strftime('%H:%M:%S')}] 已成功连接传感器 {sensor_id}"
+            )
+            return sensor, units
+
+        except KeyboardInterrupt:
+            safe_disconnect(sensor)
+            raise
+        except Exception as exc:
+            safe_disconnect(sensor)
+            if not AUTO_RECONNECT and initial_connect:
+                raise
+            if attempt == 1:
+                print(f"连接暂未建立（{exc}），将在 {RECONNECT_INTERVAL_SECONDS} 秒后继续重试...")
+            time.sleep(RECONNECT_INTERVAL_SECONDS)
+
+
 def main():
     url = f"http://{DASHBOARD_HOST}:{DASHBOARD_PORT}"
     server = start_dashboard_server()
@@ -585,24 +656,16 @@ def main():
         m for m in EXTRA_MEASUREMENTS if m != TARGET_MEASUREMENT
     ]
 
-    sensor = PASCOBLEDevice()
-    print(f"正在连接传感器 {SENSOR_ID}...")
-    sensor.connect_by_id(SENSOR_ID)
-
-    units = {}
     headers = ["timestamp"]
+    # 首次连上后再获取确切单位并写入表头
+    sensor, units = connect_sensor_with_retry(SENSOR_ID, all_measurements, initial_connect=True)
     for m in all_measurements:
-        unit = sensor.get_measurement_unit(m)
-        units[m] = unit
+        unit = units[m]
         headers.append(f"{m} ({unit})" if unit else m)
     headers.append("alert_status")
 
-    with state_lock:
-        shared_state["connected"] = True
-        shared_state["unit"] = units[TARGET_MEASUREMENT]
-
     last_alert_time = {"LOW": 0.0, "HIGH": 0.0}
-    print(f"已连接并开始每秒采集（按 Ctrl+C 停止），CSV 保存至：{CSV_PATH}")
+    print(f"开始每秒采集（按 Ctrl+C 停止），CSV 保存至：{CSV_PATH}")
 
     try:
         with CSV_PATH.open("w", newline="", encoding="utf-8-sig") as f:
@@ -616,8 +679,30 @@ def main():
                 now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
                 short_time = now_dt.strftime("%H:%M:%S")
 
-                values = {m: sensor.read_data(m) for m in all_measurements}
-                target_val = values[TARGET_MEASUREMENT]
+                try:
+                    values = {m: sensor.read_data(m) for m in all_measurements}
+                    target_val = values[TARGET_MEASUREMENT]
+                    if target_val is None:
+                        raise RuntimeError("传感器返回空读数，可能已断开连接")
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:
+                    append_log_message(
+                        f"[{short_time}] 蓝牙连接中断或读取失败（{exc}），准备自动重连..."
+                    )
+                    safe_disconnect(sensor)
+                    if not AUTO_RECONNECT:
+                        raise
+
+                    # 重新打开电源并恢复红灯闪烁后，将自动连上
+                    sensor, new_units = connect_sensor_with_retry(
+                        SENSOR_ID, all_measurements, initial_connect=False
+                    )
+                    units.update(new_units)
+                    with state_lock:
+                        shared_state["unit"] = units[TARGET_MEASUREMENT]
+                    continue
+
                 alert_status = "NORMAL"
 
                 with state_lock:
@@ -625,40 +710,35 @@ def main():
                     high_th = shared_state["high_threshold"]
                     should_write_csv = shared_state["csv_recording"]
 
-                if target_val is not None:
-                    now_mono = time.monotonic()
-                    if low_th is not None and target_val < low_th:
-                        alert_status = "LOW"
-                        if now_mono - last_alert_time["LOW"] >= ALERT_COOLDOWN_SECONDS:
-                            last_alert_time["LOW"] = now_mono
-                            msg = f"[{short_time}] 过低告警: {target_val} {units[TARGET_MEASUREMENT]} (< {low_th})"
-                            print(msg)
-                            with state_lock:
-                                shared_state["alerts"].append(msg)
-                    elif high_th is not None and target_val > high_th:
-                        alert_status = "HIGH"
-                        if now_mono - last_alert_time["HIGH"] >= ALERT_COOLDOWN_SECONDS:
-                            last_alert_time["HIGH"] = now_mono
-                            msg = f"[{short_time}] 过高告警: {target_val} {units[TARGET_MEASUREMENT]} (> {high_th})"
-                            print(msg)
-                            with state_lock:
-                                shared_state["alerts"].append(msg)
+                now_mono = time.monotonic()
+                if low_th is not None and target_val < low_th:
+                    alert_status = "LOW"
+                    if now_mono - last_alert_time["LOW"] >= ALERT_COOLDOWN_SECONDS:
+                        last_alert_time["LOW"] = now_mono
+                        msg = f"[{short_time}] 过低告警: {target_val} {units[TARGET_MEASUREMENT]} (< {low_th})"
+                        append_log_message(msg)
+                elif high_th is not None and target_val > high_th:
+                    alert_status = "HIGH"
+                    if now_mono - last_alert_time["HIGH"] >= ALERT_COOLDOWN_SECONDS:
+                        last_alert_time["HIGH"] = now_mono
+                        msg = f"[{short_time}] 过高告警: {target_val} {units[TARGET_MEASUREMENT]} (> {high_th})"
+                        append_log_message(msg)
 
-                    with state_lock:
-                        shared_state["latest_value"] = float(target_val)
-                        shared_state["latest_time"] = now_str
-                        shared_state["alert_status"] = alert_status
-                        shared_state["min_value"] = (
-                            float(target_val)
-                            if shared_state["min_value"] is None
-                            else min(shared_state["min_value"], float(target_val))
-                        )
-                        shared_state["max_value"] = (
-                            float(target_val)
-                            if shared_state["max_value"] is None
-                            else max(shared_state["max_value"], float(target_val))
-                        )
-                        shared_state["history"].append({"t": short_time, "v": float(target_val)})
+                with state_lock:
+                    shared_state["latest_value"] = float(target_val)
+                    shared_state["latest_time"] = now_str
+                    shared_state["alert_status"] = alert_status
+                    shared_state["min_value"] = (
+                        float(target_val)
+                        if shared_state["min_value"] is None
+                        else min(shared_state["min_value"], float(target_val))
+                    )
+                    shared_state["max_value"] = (
+                        float(target_val)
+                        if shared_state["max_value"] is None
+                        else max(shared_state["max_value"], float(target_val))
+                    )
+                    shared_state["history"].append({"t": short_time, "v": float(target_val)})
 
                 if should_write_csv:
                     row = [now_str] + [values[m] for m in all_measurements] + [alert_status]
@@ -675,7 +755,8 @@ def main():
     finally:
         with state_lock:
             shared_state["connected"] = False
-        sensor.disconnect()
+            shared_state["alert_status"] = "WAITING"
+        safe_disconnect(sensor)
         server.shutdown()
         print("已断开蓝牙连接并关闭仪表盘服务。")
 
